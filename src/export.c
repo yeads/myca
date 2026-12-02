@@ -96,27 +96,31 @@ static BOOL identify_transaction(const ExportTransaction *tx, SECURITY_ATTRIBUTE
     return file_write_new(tx->tag, &empty, sa, error);
 }
 
-/* Keep the directory pinned without DELETE access while files are renamed into
-   it. For cleanup, retain its identity across the change of sharing mode. */
+/* Acquire DELETE only after publication. Verify the directory under the new
+   handle before removing it in case the name changed during the handoff. */
 static BOOL remove_transaction_directory(ExportTransaction *tx, WCHAR *error)
 {
-    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
     FILE_DISPOSITION_INFO dispose = {TRUE};
-    HANDLE anchor, cleanup;
+    BY_HANDLE_FILE_INFORMATION before, after;
+    HANDLE cleanup;
     BOOL ok;
-    anchor = ReOpenFile(tx->handle, FILE_READ_ATTRIBUTES, share, flags);
-    if (anchor == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot reopen the export transaction directory.");
+    if (!GetFileInformationByHandle(tx->handle, &before))
+        return win_fail(error, L"Cannot identify the export transaction directory.");
     CloseHandle(tx->handle);
     tx->handle = INVALID_HANDLE_VALUE;
-    cleanup = ReOpenFile(anchor, DELETE, share, flags);
-    if (cleanup == INVALID_HANDLE_VALUE) ok = win_fail(error, L"Cannot open the export transaction directory for removal.");
-    else {
+    cleanup = CreateFileW(tx->dir, FILE_READ_ATTRIBUTES | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          NULL, OPEN_EXISTING, flags, NULL);
+    if (cleanup == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot open the export transaction directory for removal.");
+    if (!GetFileInformationByHandle(cleanup, &after))
+        ok = win_fail(error, L"Cannot identify the export transaction directory.");
+    else if (before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
+             before.nFileIndexHigh != after.nFileIndexHigh || before.nFileIndexLow != after.nFileIndexLow)
+        ok = fail(error, L"The export transaction directory changed during cleanup.");
+    else
         ok = SetFileInformationByHandle(cleanup, FileDispositionInfo, &dispose, sizeof(dispose)) ||
              win_fail(error, L"Cannot remove the export transaction directory.");
-        CloseHandle(cleanup);
-    }
-    CloseHandle(anchor);
+    CloseHandle(cleanup);
     return ok;
 }
 
