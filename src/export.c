@@ -96,6 +96,30 @@ static BOOL identify_transaction(const ExportTransaction *tx, SECURITY_ATTRIBUTE
     return file_write_new(tx->tag, &empty, sa, error);
 }
 
+/* Keep the directory pinned without DELETE access while files are renamed into
+   it. For cleanup, retain its identity across the change of sharing mode. */
+static BOOL remove_transaction_directory(ExportTransaction *tx, WCHAR *error)
+{
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    FILE_DISPOSITION_INFO dispose = {TRUE};
+    HANDLE anchor, cleanup;
+    BOOL ok;
+    anchor = ReOpenFile(tx->handle, FILE_READ_ATTRIBUTES, share, flags);
+    if (anchor == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot reopen the export transaction directory.");
+    CloseHandle(tx->handle);
+    tx->handle = INVALID_HANDLE_VALUE;
+    cleanup = ReOpenFile(anchor, DELETE, share, flags);
+    if (cleanup == INVALID_HANDLE_VALUE) ok = win_fail(error, L"Cannot open the export transaction directory for removal.");
+    else {
+        ok = SetFileInformationByHandle(cleanup, FileDispositionInfo, &dispose, sizeof(dispose)) ||
+             win_fail(error, L"Cannot remove the export transaction directory.");
+        CloseHandle(cleanup);
+    }
+    CloseHandle(anchor);
+    return ok;
+}
+
 static BOOL open_transaction(ExportTransaction *tx, const WCHAR *crt, SECURITY_ATTRIBUTES *sa, WCHAR *error)
 {
     BOOL created;
@@ -115,13 +139,12 @@ static BOOL open_transaction(ExportTransaction *tx, const WCHAR *crt, SECURITY_A
     created = CreateDirectoryW(tx->dir, sa);
     if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
         return win_fail(error, L"Cannot create the private export transaction directory.");
-    tx->handle = CreateFileW(tx->dir, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | DELETE,
+    tx->handle = CreateFileW(tx->dir, READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (tx->handle == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot open the export transaction directory.");
     if (!private_directory(tx->handle, sa, error)) {
-        FILE_DISPOSITION_INFO dispose = {TRUE};
-        if (created) SetFileInformationByHandle(tx->handle, FileDispositionInfo, &dispose, sizeof(dispose));
+        if (created) remove_transaction_directory(tx, NULL);
         return FALSE;
     }
     return identify_transaction(tx, sa, error);
@@ -276,7 +299,6 @@ static BOOL export_pair(const Profile *p, const WCHAR *crt, const WCHAR *key, co
 {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, FALSE};
     ExportTransaction tx = {0};
-    FILE_DISPOSITION_INFO dispose = {TRUE};
     Buffer secret = {0}, marker = {0};
     BOOL create_pending, replace_pending, undo_pending, has_cert, has_key;
     BOOL pending = TRUE, ok = FALSE;
@@ -303,8 +325,7 @@ static BOOL export_pair(const Profile *p, const WCHAR *crt, const WCHAR *key, co
     ok = TRUE;
 done:
     if (!pending && (!clear_staging(&tx, ok ? error : NULL) || !discard_file(tx.tag, ok ? error : NULL) ||
-        !SetFileInformationByHandle(tx.handle, FileDispositionInfo, &dispose, sizeof(dispose)))) {
-        if (ok) win_fail(error, L"Cannot clean up the completed export transaction.");
+        !remove_transaction_directory(&tx, ok ? error : NULL))) {
         ok = FALSE;
     }
     if (tx.handle != INVALID_HANDLE_VALUE) CloseHandle(tx.handle);
