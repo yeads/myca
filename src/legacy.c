@@ -43,8 +43,13 @@ BOOL document_open_legacy(Document *doc, const WCHAR *root_path, WCHAR *error)
     folder[prefix] = 0;
     swprintf(path, MAX_PATH, L"%lsstore.lock", folder);
     lock = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (lock == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND)
-        return win_fail(error, L"Close the previous version of MyCA before opening its records.");
+    if (lock == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
+        /* Remove only a lock created by this import, including after a crash. */
+        lock = CreateFileW(path, GENERIC_READ | DELETE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    }
+    if (lock == INVALID_HANDLE_VALUE)
+        return win_fail(error, L"Cannot lock the legacy store. Close the previous version of MyCA and check directory permissions.");
     if (!read_legacy(&doc->root, root_path, L"root", error)) goto done;
     swprintf(path, MAX_PATH, L"%ls*.mca", folder);
     find = FindFirstFileW(path, &entry);
@@ -67,7 +72,7 @@ BOOL document_open_legacy(Document *doc, const WCHAR *root_path, WCHAR *error)
     ok = document_validate(doc, error);
 done:
     if (find != INVALID_HANDLE_VALUE) FindClose(find);
-    if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+    CloseHandle(lock);
     if (!ok) document_close(doc);
     return ok;
 }

@@ -77,21 +77,49 @@ BOOL random_hex(WCHAR *out, DWORD bytes, WCHAR *error)
     return TRUE;
 }
 
+BOOL file_write_new(const WCHAR *path, const Buffer *data, SECURITY_ATTRIBUTES *security, WCHAR *error)
+{
+    DWORD written = 0;
+    BOOL ok;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot create the export file.");
+    ok = (!data->size || (WriteFile(file, data->data, data->size, &written, NULL) && written == data->size))
+         && FlushFileBuffers(file);
+    if (!ok) win_fail(error, L"Cannot write the export file.");
+    CloseHandle(file);
+    if (!ok) DeleteFileW(path);
+    return ok;
+}
+
 BOOL file_stage(const WCHAR *path, const Buffer *data, WCHAR temp[MAX_PATH], WCHAR *error)
 {
     WCHAR candidate[MAX_PATH];
-    HANDLE file;
-    DWORD written = 0;
-    BOOL ok;
-    if (!sibling_path(path, candidate, error)) return FALSE;
-    file = CreateFileW(candidate, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot create the export file.");
-    ok = WriteFile(file, data->data, data->size, &written, NULL) && written == data->size && FlushFileBuffers(file);
-    if (!ok) win_fail(error, L"Cannot write the export file.");
-    CloseHandle(file);
-    if (ok) wcscpy(temp, candidate);
-    else DeleteFileW(candidate);
-    return ok;
+    if (!sibling_path(path, candidate, error) || !file_write_new(candidate, data, NULL, error)) return FALSE;
+    wcscpy(temp, candidate);
+    return TRUE;
+}
+
+BOOL file_publish(const WCHAR *staged, const WCHAR *destination, BOOL exists, WCHAR *error)
+{
+    WCHAR backup[MAX_PATH];
+    DWORD code;
+    if (!exists)
+        return MoveFileExW(staged, destination, MOVEFILE_WRITE_THROUGH) || win_fail(error, L"Cannot publish the file.");
+
+    /* Preserve the destination DACL and streams. A backup keeps the original
+       recoverable even if ReplaceFile fails after moving it aside. */
+    if (!sibling_path(destination, backup, error)) return FALSE;
+    if (ReplaceFileW(destination, staged, backup, 0, NULL, NULL)) {
+        DeleteFileW(backup);
+        return TRUE;
+    }
+    code = GetLastError();
+    if (code == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !MoveFileExW(backup, destination, MOVEFILE_WRITE_THROUGH)) {
+        if (error) swprintf(error, ERR_CAP, L"Cannot replace the file. The previous version is at %ls.", backup);
+        return FALSE;
+    }
+    SetLastError(code);
+    return win_fail(error, L"Cannot replace the file.");
 }
 
 BOOL pem_encode(const BYTE *data, DWORD size, const char *label, Buffer *out, WCHAR *error)
@@ -133,13 +161,20 @@ BOOL profile_name_valid(const WCHAR *name)
     return TRUE;
 }
 
+DWORD parse_ip_address(const WCHAR *name, BYTE address[16])
+{
+    if (InetPtonW(AF_INET, name, address) == 1) return 4;
+    if (InetPtonW(AF_INET6, name, address) == 1) return 16;
+    return 0;
+}
+
 static BOOL dns_valid(const WCHAR *name)
 {
     const WCHAR *p = name, *label;
     BYTE ip[16];
     size_t n = wcslen(name);
     if (!n || n > 253) return FALSE;
-    if (InetPtonW(AF_INET, name, ip) == 1 || InetPtonW(AF_INET6, name, ip) == 1) return TRUE;
+    if (parse_ip_address(name, ip)) return TRUE;
     if (p[0] == L'*' && p[1] == L'.') { p += 2; if (!wcschr(p, L'.')) return FALSE; }
     label = p;
     for (;;) {

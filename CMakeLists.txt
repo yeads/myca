@@ -21,7 +21,8 @@ target_compile_definitions(myca_core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN
 target_link_libraries(myca_core PUBLIC crypt32 advapi32 esent ws2_32 shell32)
 add_executable(myca WIN32 src/main.c resources/myca.rc)
 set_property(SOURCE resources/myca.rc APPEND PROPERTY OBJECT_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/resources/myca.ico")
+  "${CMAKE_CURRENT_SOURCE_DIR}/resources/myca.ico"
+  "${CMAKE_CURRENT_SOURCE_DIR}/resources/myca.manifest")
 target_link_libraries(myca PRIVATE myca_core comctl32 comdlg32 ole32)
 add_executable(myca_selftest tests/selftest.c)
 target_link_libraries(myca_selftest PRIVATE myca_core)
@@ -43,7 +44,7 @@ endforeach()
 enable_testing()
 add_test(NAME core_integration COMMAND myca_selftest)
 install(TARGETS myca RUNTIME DESTINATION .)
-install(FILES README.md require.md DESTINATION .)
+install(FILES README.md DESTINATION .)
 set(CPACK_GENERATOR ZIP)
 set(CPACK_PACKAGE_FILE_NAME "MyCA-${PROJECT_VERSION}-win64")
 include(CPack)

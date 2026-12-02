@@ -180,6 +180,12 @@ static BOOL full_path(const WCHAR *path, WCHAR full[MAX_PATH], WCHAR *error)
     return (n && n < MAX_PATH) || fail(error, L"Invalid document path.");
 }
 
+static BOOL legacy_root_path(const WCHAR *full)
+{
+    const WCHAR *slash = wcsrchr(full, L'\\');
+    return !_wcsicmp(slash ? slash + 1 : full, L"root.mca");
+}
+
 static BOOL same_version(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FILE_INFORMATION *b)
 {
     return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber && a->nFileIndexHigh == b->nFileIndexHigh &&
@@ -190,12 +196,10 @@ static BOOL same_version(const BY_HANDLE_FILE_INFORMATION *a, const BY_HANDLE_FI
 BOOL document_open(Document *doc, const WCHAR *path, WCHAR *error)
 {
     WCHAR full[MAX_PATH];
-    const WCHAR *slash;
     HANDLE file;
     BOOL ok;
     if (!full_path(path, full, error)) return FALSE;
-    slash = wcsrchr(full, L'\\');
-    if (slash && !_wcsicmp(slash + 1, L"root.mca")) return document_open_legacy(doc, full, error);
+    if (legacy_root_path(full)) return document_open_legacy(doc, full, error);
     file = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return win_fail(error, L"Cannot open the document.");
     ok = GetFileInformationByHandle(file, &doc->saved_file) || win_fail(error, L"Cannot read the document information.");
@@ -210,11 +214,16 @@ static BOOL file_version(const WCHAR *path, BY_HANDLE_FILE_INFORMATION *info)
 {
     HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    BOOL ok;
+    DWORD code;
     if (file == INVALID_HANDLE_VALUE) return FALSE;
-    ok = GetFileInformationByHandle(file, info);
+    if (!GetFileInformationByHandle(file, info)) {
+        code = GetLastError();
+        CloseHandle(file);
+        SetLastError(code);
+        return FALSE;
+    }
     CloseHandle(file);
-    return ok;
+    return TRUE;
 }
 
 BOOL document_save(Document *doc, const WCHAR *path, WCHAR *error)
@@ -222,25 +231,37 @@ BOOL document_save(Document *doc, const WCHAR *path, WCHAR *error)
     WCHAR full[MAX_PATH], tmp[MAX_PATH];
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE guard;
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, exists;
     Profile *p;
-    if (!full_path(path, full, error) || !sibling_path(full, tmp, error)) return FALSE;
+    if (!full_path(path, full, error)) return FALSE;
+    if (legacy_root_path(full))
+        return fail(error, L"root.mca is reserved for legacy certificates. Choose a different document name.");
+    if (!sibling_path(full, tmp, error)) return FALSE;
     guard = file_guard(full, error);
     if (guard == INVALID_HANDLE_VALUE) return FALSE;
-    if (!_wcsicmp(full, doc->path) && (!file_version(full, &info) || !same_version(&doc->saved_file, &info))) {
+    exists = GetFileAttributesW(full) != INVALID_FILE_ATTRIBUTES;
+    if (!exists && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        win_fail(error, L"Cannot check the destination document."); goto done;
+    }
+    if (!_wcsicmp(full, doc->path) && (!exists || !file_version(full, &info) || !same_version(&doc->saved_file, &info))) {
         fail(error, L"The saved document has changed or moved. Use Save As to keep your changes in another file.");
         goto done;
     }
     if (!transfer(doc, tmp, TRUE, error)) goto done;
-    if (!file_version(tmp, &info) || !MoveFileExW(tmp, full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        win_fail(error, L"Cannot save the document."); goto done;
-    }
+    if (!file_publish(tmp, full, exists, error)) goto done;
     wcscpy(doc->path, full);
-    doc->saved_file = info;
     doc->saved_revision = doc->revision;
     doc->root.temporary_key = FALSE;
     for (p = doc->sites; p; p = p->next) p->temporary_key = FALSE;
-    ok = TRUE;
+    /* A rename can change the file ID on FAT. Query the final name while the
+       guard is held, after making the published document's keys permanent. */
+    if (file_version(full, &info)) {
+        doc->saved_file = info;
+        ok = TRUE;
+    } else {
+        memset(&doc->saved_file, 0, sizeof(doc->saved_file));
+        win_fail(error, L"The document was saved but its version could not be read. Reopen it before saving again.");
+    }
 done:
     if (!ok) DeleteFileW(tmp);
     CloseHandle(guard);

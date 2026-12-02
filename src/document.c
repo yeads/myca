@@ -240,19 +240,66 @@ static BOOL move_change(Document *doc, BOOL redo)
 BOOL document_undo(Document *doc) { return move_change(doc, FALSE); }
 BOOL document_redo(Document *doc) { return move_change(doc, TRUE); }
 
+static BOOL san_matches_names(const CERT_ALT_NAME_INFO *san, WCHAR names[][254], DWORD count)
+{
+    BOOL matched[MAX_SANS] = {FALSE};
+    DWORD i, j;
+    if (san->cAltEntry != count) return FALSE;
+    for (i = 0; i < count; ++i) {
+        BYTE ip[16];
+        DWORD ip_size = parse_ip_address(names[i], ip);
+        for (j = 0; j < count; ++j) {
+            const CERT_ALT_NAME_ENTRY *entry = &san->rgAltEntry[j];
+            if (matched[j]) continue;
+            if (ip_size) {
+                if (entry->dwAltNameChoice != CERT_ALT_NAME_IP_ADDRESS ||
+                    entry->IPAddress.cbData != ip_size || memcmp(ip, entry->IPAddress.pbData, ip_size)) continue;
+            } else if (entry->dwAltNameChoice != CERT_ALT_NAME_DNS_NAME ||
+                       _wcsicmp(names[i], entry->pwszDNSName)) continue;
+            matched[j] = TRUE;
+            break;
+        }
+        if (j == count) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL validate_site_names(const Profile *p, WCHAR *error)
+{
+    WCHAR names[MAX_SANS][254];
+    DWORD count, i, size = 0;
+    const CERT_INFO *info = p->cert->pCertInfo;
+    const CERT_EXTENSION *ext = NULL;
+    CERT_ALT_NAME_INFO *san = NULL;
+    BOOL match;
+    if (!domains_parse(p->domains, names, &count, NULL, error)) return FALSE;
+    for (i = 0; i < info->cExtension; ++i) {
+        if (strcmp(info->rgExtension[i].pszObjId, szOID_SUBJECT_ALT_NAME2)) continue;
+        if (ext) return fail(error, L"Duplicate subject alternative name extension.");
+        ext = &info->rgExtension[i];
+    }
+    if (!ext || !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME,
+        ext->Value.pbData, ext->Value.cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &san, &size))
+        return fail(error, L"Invalid or missing subject alternative names in the website certificate.");
+    match = san_matches_names(san, names, count);
+    LocalFree(san);
+    return match || fail(error, L"The stored domains do not match the website certificate's subject alternative names.");
+}
+
 BOOL document_validate(const Document *doc, WCHAR *error)
 {
     const Profile *p = &doc->root;
     if (!p->cert || wcscmp(p->name, L"root") || p->domains[0]) return fail(error, L"Invalid root certificate record.");
     for (;;) {
         const BOOL root = p == &doc->root;
-        WCHAR names[MAX_SANS][254];
-        DWORD count, size = 0;
+        DWORD size = 0;
         CERT_EXTENSION *ext;
         CERT_BASIC_CONSTRAINTS2_INFO *constraints = NULL;
         BOOL valid_role;
-        if (!root && (!profile_name_valid(p->name) || !domains_parse(p->domains, names, &count, NULL, error)))
-            return fail(error, L"Invalid website certificate record.");
+        if (!root) {
+            if (!p->cert || !profile_name_valid(p->name)) return fail(error, L"Invalid website certificate record.");
+            if (!validate_site_names(p, error)) return FALSE;
+        }
         if (wcsncmp(p->container, L"MyCA-", 5) || wcslen(p->container) != 37 ||
             wcsspn(p->container + 5, L"0123456789abcdef") != 32) return fail(error, L"Invalid key container identifier.");
         ext = CertFindExtension(szOID_BASIC_CONSTRAINTS2, p->cert->pCertInfo->cExtension, p->cert->pCertInfo->rgExtension);

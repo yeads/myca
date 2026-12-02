@@ -204,13 +204,11 @@ BOOL crypto_issue(PCCERT_CONTEXT root, const WCHAR *signer_container,
         if (!extension(&extensions[ext_count++], szOID_ENHANCED_KEY_USAGE, FALSE, X509_ENHANCED_KEY_USAGE, &eku, error)) goto done;
         if (!domains_parse(domains, san_names, &san_count, NULL, error)) goto done;
         for (i = 0; i < san_count; ++i) {
-            int family = 0;
-            if (InetPtonW(AF_INET, san_names[i], san_ips[i]) == 1) family = AF_INET;
-            else if (InetPtonW(AF_INET6, san_names[i], san_ips[i]) == 1) family = AF_INET6;
-            if (family) {
+            DWORD ip_size = parse_ip_address(san_names[i], san_ips[i]);
+            if (ip_size) {
                 san_entries[i].dwAltNameChoice = CERT_ALT_NAME_IP_ADDRESS;
                 san_entries[i].IPAddress.pbData = san_ips[i];
-                san_entries[i].IPAddress.cbData = family == AF_INET ? 4 : 16;
+                san_entries[i].IPAddress.cbData = ip_size;
             } else {
                 san_entries[i].dwAltNameChoice = CERT_ALT_NAME_DNS_NAME;
                 san_entries[i].pwszDNSName = san_names[i];
